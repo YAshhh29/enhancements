@@ -6,7 +6,7 @@ authors:
   - "@nameetsinha7-hue"
 status: provisional  # provisional | implementable | implemented | deferred | rejected | withdrawn | replaced
 created: 2026-12-10
-last-updated: 2026-12-12
+last-updated: 2026-12-23
 tracking-issue: https://github.com/gemaraproj/enhancements/issues/9
 affected-repositories:
   - gemaraproj/gemara
@@ -26,8 +26,7 @@ two artifacts. CUE validates one artifact at a time, so it never sees the other 
 references. A log can cite a requirement that doesn't exist and still validate. This proposal
 defines a versioned contract in the spec for these references: which fields are references, what
 each must resolve to, and what a checker reports. grcli resolves the artifacts and runs the
-checks, as part of an `audit` command over a resolved bundle, following the split in
-[#4](https://github.com/gemaraproj/enhancements/issues/4).
+checks, following the split in [#4](https://github.com/gemaraproj/enhancements/issues/4).
 
 ## Motivation
 
@@ -86,15 +85,30 @@ Published logs do. On 2026-12-11, hub.grc.store listed 23 EvaluationLogs, all wr
 Privateer plugins for 15 projects. Each one cites the OSPS Baseline 106 times as
 `reference-id: osps-baseline` (or `osps-baseline-2026-08`) and declares no `mapping-references`
 at all, so nothing in the log says which catalog, or which version of it, was evaluated.
-`grcli validate` accepts every one of them. The first hop is out of scope here (see
+grcli's validation accepts every one of them. The first hop is out of scope here (see
 Non-Goals), but the rules in this proposal can't say anything about these logs until it holds.
+
+The second hop looks different. On 2026-12-12 a
+[small script](https://github.com/YAshhh29/gemara-refcheck) checked it across the 73 artifacts it
+could fetch from grc.store. All 1,455 entry citations it could follow name an entry that exists.
+Another 301 couldn't be checked. They are all guideline mappings from FINOS CCC control catalogs
+into published standards such as NIST SP 800-53, NIST CSF and the CSA CCM, 150 through a `url` that
+isn't on grc.store and 151 with no `url` at all. So wrong ids aren't the problem in published
+artifacts today. The problem is what can't be checked, because nothing tells the reader which
+references those are.
+
+Declaring the catalog doesn't settle it either. Privateer now writes it into its logs
+([privateer-sdk#489](https://github.com/privateerproj/privateer-sdk/pull/489)), and by 2026-12-23
+11 of the 24 logs on hub.grc.store had it. All 11 name version `v2026.08.28` with no `url`, but the
+only version of the OSPS Baseline on grc.store is `v2026.08.26`. Two of them also use
+`osps-baseline-2026-08` as the id, and no artifact there has that id. So the first hop now holds for
+these logs, and the second still can't be checked.
 
 This isn't limited to evaluation logs. Across the schema, 36 fields hold a reference, typed as
 `#EntryMapping`, `#ArtifactMapping`, `#MultiEntryMapping`, `#TypedMapping`, `#EvidenceMapping`,
 `#CatalogImport` or `#GuidanceImport`. They appear in catalogs, policies, mapping documents and
-every kind of log. `grcli unpack --with-imports` and `--with-references` can already pull the
-artifacts that mapping references point at, when their `url` names a grc.store hub. Nothing checks
-that an `entry-id` exists in what was pulled.
+every kind of log. grcli can already pull the artifacts that mapping references point at, when
+their `url` names a grc.store hub. Nothing checks that an `entry-id` exists in what was pulled.
 
 ### Who this affects
 
@@ -106,7 +120,7 @@ that an `entry-id` exists in what was pulled.
   [gemara#550](https://github.com/gemaraproj/gemara/pull/550) showed one is doable, but separate
   walkers can reach different verdicts on the same artifact.
   [#4](https://github.com/gemaraproj/enhancements/issues/4) describes the same problem for
-  `validate` in grcli and gemara-mcp.
+  validation in grcli and gemara-mcp.
 
 ### Where this fits
 
@@ -123,10 +137,10 @@ The EvaluationLog to ControlCatalog references are the first case. This table is
 
 | Reference | Field | Must resolve to | Failures, in the order they're checked |
 |:--|:--|:--|:--|
-| Control | `evaluations[].control` | a `controls[].id` in the catalog its mapping reference names | `ref.artifact-exists`: the mapping reference resolves to no artifact<br>`ref.entry-exists`: the catalog has no entry with that id<br>`ref.entry-kind`: the entry isn't a Control |
+| Control | `evaluations[].control` | a control in the catalog its mapping reference names, either defined there or imported by it | `ref.artifact-exists`: the place the mapping reference names has no such artifact or version<br>`ref.entry-exists`: the catalog has no entry with that id<br>`ref.entry-kind`: the entry isn't a Control |
 | Assessment requirement | `evaluations[].assessment-logs[].requirement` | an `assessment-requirements[].id` under the control the evaluation cites | `ref.entry-exists`: the catalog has no entry with that id<br>`ref.entry-kind`: the entry isn't an AssessmentRequirement<br>`ref.parent-contains`: the requirement belongs to a different control |
 
-Three refinements came out of the follow-up discussion and review:
+These refinements came out of the follow-up discussion and review:
 
 - A requirement's `reference-id`, when given, must match its control's. CUE already enforces this
   (`evaluationlog.cue`, tested by `bad-evaluation-log-mismatched-reference-id.yaml`), so it isn't a
@@ -137,6 +151,27 @@ Three refinements came out of the follow-up discussion and review:
 - A requirement doesn't repeat `ref.artifact-exists`, because it depends on its control. When the
   control's target artifact is missing or can't be checked, the control's requirements are
   reported as unchecked, not as `ref.entry-exists` failures.
+- A missing artifact is a failure only when the checker got a definite answer: it reached the place
+  the reference names, and the artifact or version isn't there. When the checker can't tell, the
+  reference is unchecked. That covers a source it can't reach or isn't allowed to read, a `url` that
+  doesn't lead to a Gemara artifact, and a reference with no `url` whose id it can't find.
+- An entry a catalog imports counts as an entry of that catalog. FINOS CCC's
+  [VM catalog](https://github.com/finos/common-cloud-controls/blob/main/catalogs/compute/virtual-machines/controls.yaml)
+  imports `CCC.Core.CN02` and doesn't define it, so a log that cites `CCC.Core.CN02` through the VM
+  catalog resolves. The checker follows the import to the Core catalog, which defines the control
+  and its requirements. A control that is in Core but that the VM catalog doesn't import still fails
+  `ref.entry-exists`. If the import itself is broken, the import is the failure, and the log's
+  citation is unchecked. Policies need this too, since a policy that imports the VM catalog can only
+  exclude `CCC.Core.CN02` through it. Citing Core directly also resolves, and is what Privateer does
+  since [privateer-sdk#566](https://github.com/privateerproj/privateer-sdk/pull/566).
+- An id has to name one entry in the scope it resolves in. A reference that matches two is
+  unchecked, because the checker can't tell which one was meant. The schema already requires control
+  ids to be unique within a catalog, and [gemara#671](https://github.com/gemaraproj/gemara/pull/671)
+  proposes the same for requirement ids. Neither counts inherited entries, so a catalog that defines
+  a control with the same id as one it imports validates today. Tools then have to pick one:
+  Privateer keeps the catalog's own control and logs a warning. CUE can compare the ids listed under
+  `imports`. Requirement ids under an imported control, and anything that comes in through
+  `extends`, aren't in the file, so those need a cross-artifact rule.
 
 The other reference fields get rows of their own in the design.
 
@@ -145,12 +180,17 @@ The other reference fields get rows of their own in the design.
 - Name every field that is a cross-artifact reference, the kind of entry it must resolve to, and
   the scope it resolves in: the referenced artifact or a parent entry within it. Say which
   self-references are supported.
+- Say how inherited entries resolve: which entries a catalog gets through `imports` and `extends`,
+  and what a checker reports when the inherited entry can't be found.
+- Say which ids must be unique, and in what scope, counting inherited entries, so that a reference
+  names exactly one entry.
 - Define the failures a checker reports, with stable rule ids such as `ref.entry-exists` and an
   order between rules that overlap.
-- Say what a checker reports when it can't check a reference: a missing dependency, an ambiguous
-  target, an unsupported version, a target that isn't a Gemara artifact, or a `reference-id` that
-  names no declared mapping reference (the first hop, see Non-Goals). These are reported as
-  unchecked, never as passed.
+- Say what a checker reports when it can't check a reference: a target it can't reach or identify,
+  an id that matches more than one entry, an unsupported version, a target that isn't a Gemara
+  artifact, or a `reference-id` that names no declared mapping reference (the first hop, see
+  Non-Goals). These are reported as unchecked, never as passed. A target that is known not to exist
+  is a failure.
 - Say how a reference picks the version of its target (`mapping-references[].version`), and,
   separately, how a checker picks which rules apply (the citing artifact's `gemara-version`).
 - Ship passing and failing cases for every rule in gemaraproj/gemara, building on
@@ -161,7 +201,8 @@ The other reference fields get rows of their own in the design.
 
 - In-artifact checks, including the first hop. Requiring every `reference-id` to name a declared
   mapping reference belongs to gemara#584 workstream 2. It would turn the five fixtures above, and
-  every published Privateer log, from passing to failing, so it needs its own sequencing.
+  every published log that doesn't declare its catalog, from passing to failing, so it needs its own
+  sequencing.
 - Changing the shape of existing references, such as `AssessmentPlan.requirement-id`
   ([#5](https://github.com/gemaraproj/enhancements/issues/5)) or bare-string ids like a Policy's
   `exclusions`. Those get rows in the contract as they are.
@@ -189,11 +230,12 @@ The design needs to answer:
   referenced from a 1.6 log, and what that needs from the `gemara-version` values in the fixtures
   ([gemara#698](https://github.com/gemaraproj/gemara/issues/698)).
 - **Where the contract lives,** and how it is tied to schema releases.
-- **How grcli runs the checks.** They belong in a `grcli audit` command that works on a resolved
-  bundle of artifacts, not on one file at a time.
-  [#4](https://github.com/gemaraproj/enhancements/issues/4) treats grcli's resolve format as a
-  spec contract, so the design should say whether the checks read that bundle as it is or need
-  more from it, and how `audit` reports a reference it couldn't check.
+- **What the checks need from grcli.** They work on a resolved set of artifacts, not on one file at
+  a time. [#4](https://github.com/gemaraproj/enhancements/issues/4) decides when grcli runs them and
+  what it does with the result. The design should say what the checks read from the resolved set,
+  and what they return for a failure and for an unchecked reference.
+- **Inheritance.** How far a checker follows imports of imports, and whether `extends` brings in
+  every entry of the catalog it names. The schema only says that a catalog "builds upon" it.
 
 ## Design Details
 
